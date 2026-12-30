@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' https://api.github.com; base-uri 'none'; form-action 'none'">
+<title>오늘 내용</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f5f7;--card:#fff;--ink:#1c1f24;--soft:#626a75;--line:#e2e5ea}
+@media(prefers-color-scheme:dark){:root{--bg:#15171b;--card:#1f2227;--ink:#eceef1;--soft:#a0a7b2;--line:#31353c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,"Malgun Gothic",sans-serif;word-break:keep-all;overflow-wrap:anywhere}
+main{max-width:640px;margin:0 auto;padding:20px 16px 48px}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:28px 0 8px;color:var(--soft)}h3{font-size:16px;margin:0}
+.soft{color:var(--soft);font-size:14px;margin:2px 0 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:0 0 10px}
+.row{display:flex;justify-content:space-between;gap:12px}.row span{color:var(--soft);font-size:14px;white-space:nowrap}
+.card p{margin:8px 0 0;white-space:pre-line}
+nav{display:flex;gap:8px;margin:16px 0 0}
+button{flex:1;min-height:44px;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:10px}
+button:disabled{opacity:.4}
+</style>
+</head>
+<body>
+<main>
+<h1 id="head">불러오는 중</h1>
+<p class="soft" id="sub"></p>
+<nav id="nav" hidden><button id="prev">전날</button><button id="again">새로 고침</button><button id="next">다음 날</button></nav>
+<div id="body"></div>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text) e.textContent = text; if (cls) e.className = cls; return e; };
+const bytes = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const today = () => new Date(Date.now() + 9 * 36e5).toISOString().slice(0, 10);
+const move = (day, n) => new Date(Date.parse(day + 'T00:00:00Z') + n * 864e5).toISOString().slice(0, 10);
+const name = day => Number(day.slice(5, 7)) + '월 ' + Number(day.slice(8)) + '일';
+let day = '', key = '', turn = 0;
+
+function say(head, sub) { $('head').textContent = head; $('sub').textContent = sub || ''; $('body').replaceChildren(); }
+
+async function load(d) {
+  // 깃허브 페이지는 1분쯤 늦게 바뀐다. 방금 올린 것을 먼저 찾고, 안 되면 페이지에 있는 것을 쓴다.
+  const m = location.hostname.match(/^([a-z0-9-]+)\.github\.io$/), dir = location.pathname.split('/').filter(x => x && !x.endsWith('.html'));
+  const tries = [['d/' + d + '.json?t=' + Date.now(), {}]];
+  if (m) tries.unshift(['https://api.github.com/repos/' + m[1] + '/' + (dir[0] || location.hostname) + '/contents/d/' + d + '.json', { headers: { Accept: 'application/vnd.github.raw+json' } }]);
+  let missing = false;
+  for (const [url, opt] of tries) {
+    try {
+      const r = await fetch(url, Object.assign({ cache: 'no-store' }, opt));
+      if (r.ok) return await r.json();
+      missing = missing || r.status === 404;
+    } catch (e) { /* 다음 방법으로 */ }
+  }
+  throw new Error(missing ? 'none' : 'net');
+}
+
+function card(title, side, text) {
+  const c = el('article', '', 'card'), r = el('div', '', 'row');
+  r.append(el('h3', title), el('span', side));
+  c.append(r);
+  if (text) c.append(el('p', text));
+  return c;
+}
+
+async function show() {
+  const mine = ++turn;
+  const m = location.hash.match(/^#(\d{4}-\d\d-\d\d)\.([A-Za-z0-9_-]{43})$/);
+  if (!m) return say('카톡의 단추로 열어 주세요', '이 주소에는 내용을 여는 열쇠가 없습니다.');
+  [, day, key] = m;
+  $('nav').hidden = false;
+  $('next').disabled = day >= today();
+  say(name(day) + ' 투자 내용', '불러오는 중');
+  try {
+    const f = await load(day);
+    const k = await crypto.subtle.importKey('raw', bytes(key), 'AES-GCM', false, ['decrypt']);
+    const p = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(f.n), additionalData: new TextEncoder().encode(day) }, k, bytes(f.c));
+    if (mine !== turn) return;
+    const x = JSON.parse(new TextDecoder().decode(p));
+    say(name(day) + ' 투자 내용', '가상매매 기록, ' + x.at + ' 기준');
+    const out = [];
+    if (x.trades.length) out.push(el('h2', '끝난 단타'));
+    for (const t of x.trades) out.push(card(t.name, t.n + '건', t.n ? t.lines.concat('합계 ' + t.total).join('\n') : '끝난 거래 없음'));
+    out.push(el('h2', '알림 ' + x.notes.length + '개'));
+    for (const n of x.notes.slice().reverse()) out.push(card(n.title, n.at, n.body));
+    $('body').replaceChildren(...out);
+  } catch (e) {
+    if (mine !== turn) return;
+    say(name(day) + ' 투자 내용', e.message === 'none' ? '이날 올라온 내용이 없습니다.' : e.message === 'net' ? '인터넷 연결을 확인하고 새로 고침을 눌러 주세요.' : '내용을 열지 못했습니다. 가장 최근 카톡의 단추로 열어 주세요.');
+  }
+}
+const go = n => { location.hash = move(day, n) + '.' + key; };
+$('prev').onclick = () => go(-1);
+$('next').onclick = () => go(1);
+$('again').onclick = show;
+addEventListener('hashchange', show);
+show();
+</script>
+</body>
+</html>
