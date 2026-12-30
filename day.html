@@ -5,12 +5,16 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' https://api.github.com; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#f4f5f7">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' https://api.github.com; base-uri 'none'; form-action 'none'; manifest-src 'self'; img-src 'self'; worker-src 'self'">
+<link rel="manifest" href="app.webmanifest">
+<link rel="icon" href="icon-192.png">
 <title>오늘 내용</title>
 <style>
 :root{color-scheme:light dark;--bg:#f4f5f7;--card:#fff;--ink:#1c1f24;--soft:#626a75;--line:#e2e5ea}
 @media(prefers-color-scheme:dark){:root{--bg:#15171b;--card:#1f2227;--ink:#eceef1;--soft:#a0a7b2;--line:#31353c}}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,"Malgun Gothic",sans-serif;word-break:keep-all;overflow-wrap:anywhere}
 main{max-width:640px;margin:0 auto;padding:20px 16px 48px}
 h1{font-size:22px;margin:0}h2{font-size:16px;margin:28px 0 8px;color:var(--soft)}h3{font-size:16px;margin:0}
@@ -21,36 +25,233 @@ h1{font-size:22px;margin:0}h2{font-size:16px;margin:28px 0 8px;color:var(--soft)
 nav{display:flex;gap:8px;margin:16px 0 0}
 button{flex:1;min-height:44px;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:10px}
 button:disabled{opacity:.4}
+.wide{width:100%;margin-top:12px}
+#push{margin-top:24px}
+textarea{display:block;width:100%;margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:inherit;font:14px/1.5 monospace;resize:vertical;word-break:break-all}
 </style>
 </head>
 <body>
 <main>
+<button class="wide" id="chrome" hidden>크롬에서 열기</button>
 <h1 id="head">불러오는 중</h1>
 <p class="soft" id="sub"></p>
 <nav id="nav" hidden><button id="prev">전날</button><button id="again">새로 고침</button><button id="next">다음 날</button></nav>
 <div id="body"></div>
+<button class="wide" id="install" hidden>앱으로 설치</button>
+<section class="card" id="push" hidden>
+<h3>휴대폰 알림</h3>
+<p class="soft" id="status" role="status"></p>
+<button class="wide" id="enable">알림 켜기</button>
+<button class="wide" id="reveal" hidden>글자 다시 보기</button>
+<div id="codebox" hidden>
+<p>이 글자를 복사해 Claude에게 보내 주세요.</p>
+<textarea id="code" rows="5" readonly aria-label="알림 연결 글자" spellcheck="false"></textarea>
+<button class="wide" id="copy">복사</button>
+<p class="soft" id="copied" role="status"></p>
+</div>
+</section>
 </main>
 <script>
 'use strict';
+const VAPID = 'BN4_oyKZAvs1jyRMeB8wIDKngm35a6F4RAYlslrPJgGCqMHNrKOTFbNLltTXsLFral5xAZnb_qvEdVHUDWwdJMc';
 const $ = id => document.getElementById(id);
 const el = (tag, text, cls) => { const e = document.createElement(tag); if (text) e.textContent = text; if (cls) e.className = cls; return e; };
 const bytes = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const b64url = b => btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const utf8 = s => new TextEncoder().encode(s);
 const today = () => new Date(Date.now() + 9 * 36e5).toISOString().slice(0, 10);
 const move = (day, n) => new Date(Date.parse(day + 'T00:00:00Z') + n * 864e5).toISOString().slice(0, 10);
 const name = day => Number(day.slice(5, 7)) + '월 ' + Number(day.slice(8)) + '일';
-let day = '', key = '', turn = 0;
+const automatic = !location.hash;
+const kakao = /KAKAOTALK/i.test(navigator.userAgent);
+let day = '', key = '', turn = 0, lastToday = today();
+let installPrompt = null, vapid = null, pageKey = null, working = false, pushTurn = 0;
 
-function say(head, sub) { $('head').textContent = head; $('sub').textContent = sub || ''; $('body').replaceChildren(); }
+function savedKey() {
+  try { return localStorage.getItem('k') || ''; }
+  catch (e) { return ''; }
+}
+
+function setDay(d, k) {
+  history.replaceState(null, '', '#' + d + '.' + k);
+}
+
+function register() {
+  return navigator.serviceWorker.register('sw.js');
+}
+
+if ('serviceWorker' in navigator) register().catch(() => {});
+
+if (kakao) {
+  $('chrome').hidden = false;
+  $('chrome').onclick = () => {
+    location.href = 'kakaotalk://web/openExternal?url=' + encodeURIComponent(location.href);
+  };
+}
+
+addEventListener('beforeinstallprompt', e => {
+  e.preventDefault();
+  installPrompt = e;
+  $('install').hidden = false;
+});
+
+$('install').onclick = async () => {
+  const prompt = installPrompt;
+  if (!prompt) return;
+  installPrompt = null;
+  $('install').hidden = true;
+  try {
+    await prompt.prompt();
+    await prompt.userChoice;
+  } catch (e) { /* 다음 설치 기회에 다시 표시 */ }
+};
+
+addEventListener('appinstalled', () => {
+  installPrompt = null;
+  $('install').hidden = true;
+});
+
+if (!kakao && 'serviceWorker' in navigator && 'PushManager' in window &&
+    'Notification' in window && /^[A-Za-z0-9_-]{87}$/.test(VAPID)) {
+  try {
+    const b = bytes(VAPID);
+    if (b.length === 65 && b[0] === 4 && b64url(b) === VAPID) vapid = b;
+  } catch (e) { /* 알림 열쇠가 준비되지 않음 */ }
+}
+
+function sameKey(sub) {
+  const k = sub && sub.options && sub.options.applicationServerKey;
+  return !!k && b64url(new Uint8Array(k)) === VAPID;
+}
+
+function clearCode() {
+  $('code').value = '';
+  $('codebox').hidden = true;
+  $('copied').textContent = '';
+}
+
+function resetPush() {
+  ++pushTurn;
+  pageKey = null;
+  working = false;
+  $('push').hidden = true;
+  clearCode();
+}
+
+function pushState(on, message = '') {
+  $('status').textContent = message || (on ? '알림이 켜져 있습니다' : '');
+  $('enable').hidden = on;
+  $('reveal').hidden = !on;
+  $('enable').disabled = $('reveal').disabled = working;
+  if (!on) clearCode();
+}
+
+const denied = '크롬의 사이트 설정에서 알림을 허용한 뒤 다시 눌러 주세요.';
+
+async function checkPush(k) {
+  if (!vapid || working) return;
+  pageKey = k;
+  const mine = ++pushTurn;
+  $('push').hidden = false;
+  if (Notification.permission !== 'granted') {
+    pushState(false, Notification.permission === 'denied' ? denied : '');
+    return;
+  }
+  try {
+    const reg = await register();
+    const sub = await reg.pushManager.getSubscription();
+    if (mine === pushTurn) pushState(sameKey(sub));
+  } catch (e) {
+    if (mine === pushTurn) pushState(false, '알림을 확인하지 못했습니다. 다시 눌러 주세요.');
+  }
+}
+
+async function makeCode(sub, k, mine) {
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const data = utf8(JSON.stringify({endpoint: sub.endpoint}));
+  const locked = await crypto.subtle.encrypt(
+    {name: 'AES-GCM', iv: nonce, additionalData: utf8('push')}, k, data
+  );
+  if (mine !== pushTurn) return;
+  const blob = new Uint8Array(12 + locked.byteLength);
+  blob.set(nonce);
+  blob.set(new Uint8Array(locked), 12);
+  $('code').value = 'PUSH1.' + b64url(blob);
+  $('copied').textContent = '';
+  $('codebox').hidden = false;
+}
+
+async function enablePush(ask) {
+  if (working || !pageKey || !vapid) return;
+  const mine = ++pushTurn, k = pageKey;
+  working = true;
+  $('enable').disabled = $('reveal').disabled = true;
+  clearCode();
+  let on = false, message = '';
+  try {
+    // 단추를 누른 순간에 바로 권한을 요청한다.
+    const permission = ask ? await Notification.requestPermission() : Notification.permission;
+    if (mine !== pushTurn) return;
+    if (permission !== 'granted') {
+      message = permission === 'denied' ? denied : '알림을 받으려면 허용을 눌러 주세요.';
+      return;
+    }
+    await register();
+    const reg = await navigator.serviceWorker.ready;
+    if (mine !== pushTurn) return;
+    let sub = await reg.pushManager.getSubscription();
+    if (mine !== pushTurn) return;
+    if (!sameKey(sub)) {
+      if (!ask) {
+        message = '알림 켜기를 다시 눌러 주세요.';
+        return;
+      }
+      if (sub) await sub.unsubscribe();
+      if (mine !== pushTurn) return;
+      sub = await reg.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: vapid});
+    }
+    on = true;
+    await makeCode(sub, k, mine);
+  } catch (e) {
+    message = Notification.permission === 'denied' ? denied :
+      on ? '글자를 만들지 못했습니다. 다시 눌러 주세요.' : '알림을 켜지 못했습니다. 다시 눌러 주세요.';
+  } finally {
+    if (mine === pushTurn) {
+      working = false;
+      pushState(on, message);
+    }
+  }
+}
+
+$('enable').onclick = () => enablePush(true);
+$('reveal').onclick = () => enablePush(false);
+$('copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('code').value);
+    $('copied').textContent = '복사했습니다.';
+  } catch (e) {
+    $('code').focus();
+    $('code').select();
+    $('copied').textContent = '글자를 길게 눌러 복사해 주세요.';
+  }
+};
+
+function say(head, sub) {
+  $('head').textContent = head;
+  $('sub').textContent = sub || '';
+  $('body').replaceChildren();
+}
 
 async function load(d) {
-  // 깃허브 페이지는 1분쯤 늦게 바뀐다. 방금 올린 것을 먼저 찾고, 안 되면 페이지에 있는 것을 쓴다.
-  const m = location.hostname.match(/^([a-z0-9-]+)\.github\.io$/), dir = location.pathname.split('/').filter(x => x && !x.endsWith('.html'));
+  // 방금 올린 내용을 먼저 찾고, 안 되면 깃허브 페이지에서 찾는다.
+  const m = location.hostname.match(/^([a-z0-9-]+)\.github\.io$/);
+  const dir = location.pathname.split('/').filter(x => x && !x.endsWith('.html'));
   const tries = [['d/' + d + '.json?t=' + Date.now(), {}]];
-  if (m) tries.unshift(['https://api.github.com/repos/' + m[1] + '/' + (dir[0] || location.hostname) + '/contents/d/' + d + '.json', { headers: { Accept: 'application/vnd.github.raw+json' } }]);
+  if (m) tries.unshift(['https://api.github.com/repos/' + m[1] + '/' + (dir[0] || location.hostname) + '/contents/d/' + d + '.json', {headers: {Accept: 'application/vnd.github.raw+json'}}]);
   let missing = false;
   for (const [url, opt] of tries) {
     try {
-      const r = await fetch(url, Object.assign({ cache: 'no-store' }, opt));
+      const r = await fetch(url, Object.assign({cache: 'no-store'}, opt));
       if (r.ok) return await r.json();
       missing = missing || r.status === 404;
     } catch (e) { /* 다음 방법으로 */ }
@@ -66,20 +267,45 @@ function card(title, side, text) {
   return c;
 }
 
-async function show() {
+async function show(lookBack = false) {
   const mine = ++turn;
   const m = location.hash.match(/^#(\d{4}-\d\d-\d\d)\.([A-Za-z0-9_-]{43})$/);
-  if (!m) return say('카톡의 단추로 열어 주세요', '이 주소에는 내용을 여는 열쇠가 없습니다.');
+  if (!m || !Number.isFinite(Date.parse(m[1] + 'T00:00:00Z')) || move(m[1], 0) !== m[1]) {
+    resetPush();
+    $('nav').hidden = true;
+    return say('카톡의 단추로 열어 주세요', '이 주소에는 내용을 여는 열쇠가 없습니다.');
+  }
+  if (key !== m[2]) resetPush();
   [, day, key] = m;
+  const start = day, raw = key;
   $('nav').hidden = false;
   $('next').disabled = day >= today();
   say(name(day) + ' 투자 내용', '불러오는 중');
   try {
-    const f = await load(day);
-    const k = await crypto.subtle.importKey('raw', bytes(key), 'AES-GCM', false, ['decrypt']);
-    const p = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(f.n), additionalData: new TextEncoder().encode(day) }, k, bytes(f.c));
+    let f, d = start;
+    for (let i = 0; ; i++) {
+      d = move(start, -i);
+      try {
+        f = await load(d);
+        break;
+      } catch (e) {
+        if (mine !== turn) return;
+        if (!lookBack || i >= 7 || e.message !== 'none') throw e;
+      }
+    }
+    if (mine !== turn) return;
+    const k = await crypto.subtle.importKey('raw', bytes(raw), 'AES-GCM', false, ['decrypt', 'encrypt']);
+    const p = await crypto.subtle.decrypt(
+      {name: 'AES-GCM', iv: bytes(f.n), additionalData: utf8(d)}, k, bytes(f.c)
+    );
     if (mine !== turn) return;
     const x = JSON.parse(new TextDecoder().decode(p));
+    if (d !== start) {
+      setDay(d, raw);
+      day = d;
+      $('next').disabled = day >= today();
+    }
+    try { localStorage.setItem('k', raw); } catch (e) { /* 저장이 막혀도 열 수 있다. */ }
     say(name(day) + ' 투자 내용', '가상매매 기록, ' + x.at + ' 기준');
     const out = [];
     if (x.trades.length) out.push(el('h2', '끝난 단타'));
@@ -87,17 +313,39 @@ async function show() {
     out.push(el('h2', '알림 ' + x.notes.length + '개'));
     for (const n of x.notes.slice().reverse()) out.push(card(n.title, n.at, n.body));
     $('body').replaceChildren(...out);
+    checkPush(k);
   } catch (e) {
     if (mine !== turn) return;
+    if (e.message !== 'none' && e.message !== 'net') resetPush();
     say(name(day) + ' 투자 내용', e.message === 'none' ? '이날 올라온 내용이 없습니다.' : e.message === 'net' ? '인터넷 연결을 확인하고 새로 고침을 눌러 주세요.' : '내용을 열지 못했습니다. 가장 최근 카톡의 단추로 열어 주세요.');
   }
 }
+
 const go = n => { location.hash = move(day, n) + '.' + key; };
 $('prev').onclick = () => go(-1);
 $('next').onclick = () => go(1);
-$('again').onclick = show;
-addEventListener('hashchange', show);
-show();
+$('again').onclick = () => show();
+addEventListener('hashchange', () => show());
+
+function openToday() {
+  const k = key || savedKey();
+  if (/^[A-Za-z0-9_-]{43}$/.test(k)) setDay(today(), k);
+  show(true);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  const now = today(), changed = now !== lastToday;
+  lastToday = now;
+  if (automatic && changed) openToday();
+  else show();
+});
+
+// 알림을 눌러 이미 열린 창으로 오면 오늘 내용으로 옮긴다
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => { if (e.data === 'today') openToday(); });
+
+if (automatic) openToday();
+else show();
 </script>
 </body>
 </html>
