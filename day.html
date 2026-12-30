@@ -28,6 +28,8 @@ button:disabled{opacity:.4}
 .wide{width:100%;margin-top:12px}
 #push{margin-top:24px}
 textarea{display:block;width:100%;margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:inherit;font:14px/1.5 monospace;resize:vertical;word-break:break-all}
+input{display:block;width:100%;min-height:44px;margin-top:12px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:inherit;font:inherit}
+a.wide{display:block;padding:9px;text-align:center;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:10px;text-decoration:none}
 </style>
 </head>
 <body>
@@ -36,6 +38,18 @@ textarea{display:block;width:100%;margin-top:10px;padding:10px;border:1px solid 
 <h1 id="head">불러오는 중</h1>
 <p class="soft" id="sub"></p>
 <nav id="nav" hidden><button id="prev">전날</button><button id="again">새로 고침</button><button id="next">다음 날</button></nav>
+<section id="ask" hidden>
+<h2>답할 것</h2>
+<div id="asks"></div>
+<div class="card" id="keybox" hidden>
+<h3>답을 보낼 열쇠</h3>
+<p>처음 한 번만 넣습니다. 이 휴대폰에만 저장됩니다.</p>
+<a class="wide" id="make" target="_blank" rel="noopener noreferrer">깃허브에서 열쇠 만들기</a>
+<input id="token" type="password" autocomplete="off" placeholder="github_pat_ 로 시작하는 글자" aria-label="답을 보낼 열쇠">
+<button class="wide" id="keep">저장</button>
+<p class="soft" id="kept" role="status"></p>
+</div>
+</section>
 <div id="body"></div>
 <button class="wide" id="install" hidden>앱으로 설치</button>
 <section class="card" id="push" hidden>
@@ -242,12 +256,21 @@ function say(head, sub) {
   $('body').replaceChildren();
 }
 
-async function load(d) {
+function savedToken() {
+  try { return localStorage.getItem('t') || ''; }
+  catch (e) { return ''; }
+}
+
+const load = d => fetchFile('d/' + d + '.json');
+
+async function fetchFile(file) {
   // 방금 올린 내용을 먼저 찾고, 안 되면 깃허브 페이지에서 찾는다.
   const m = location.hostname.match(/^([a-z0-9-]+)\.github\.io$/);
   const dir = location.pathname.split('/').filter(x => x && !x.endsWith('.html'));
-  const tries = [['d/' + d + '.json?t=' + Date.now(), {}]];
-  if (m) tries.unshift(['https://api.github.com/repos/' + m[1] + '/' + (dir[0] || location.hostname) + '/contents/d/' + d + '.json', {headers: {Accept: 'application/vnd.github.raw+json'}}]);
+  const tries = [[file + '?t=' + Date.now(), {}]];
+  const t = savedToken(), headers = {Accept: 'application/vnd.github.raw+json'};
+  if (m && t) tries.unshift([repoApi() + '/contents/' + file, {headers: Object.assign({Authorization: 'Bearer ' + t}, headers)}]);
+  if (m) tries.splice(t ? 1 : 0, 0, [repoApi() + '/contents/' + file, {headers}]);
   let missing = false;
   for (const [url, opt] of tries) {
     try {
@@ -258,6 +281,95 @@ async function load(d) {
   }
   throw new Error(missing ? 'none' : 'net');
 }
+
+function repoApi() {
+  const m = location.hostname.match(/^([a-z0-9-]+)\.github\.io$/);
+  const dir = location.pathname.split('/').filter(x => x && !x.endsWith('.html'));
+  return m ? 'https://api.github.com/repos/' + m[1] + '/' + (dir[0] || location.hostname) : '';
+}
+
+// ---- 승인과 불가. 답은 잠가서 깃허브 이슈로 보내고, 노트북이 가져간다 ----
+let askKey = null, askTurn = 0;
+const sent = new Map();
+
+async function loadAsks(k) {
+  askKey = k;
+  const mine = ++askTurn;
+  try {
+    const f = await fetchFile('ask.json');
+    const p = await crypto.subtle.decrypt({name: 'AES-GCM', iv: bytes(f.n), additionalData: utf8('ask')}, k, bytes(f.c));
+    const x = JSON.parse(new TextDecoder().decode(p));
+    if (mine === askTurn) drawAsks(x.asks);
+  } catch (e) { /* 물어볼 것이 없으면 아무것도 보이지 않는다 */ }
+}
+
+function drawAsks(asks) {
+  $('ask').hidden = !asks.length;
+  $('keybox').hidden = !asks.some(a => !a.state) || !!savedToken();
+  $('asks').replaceChildren(...asks.map(a => {
+    const late = Date.now() >= Date.parse(a.until);
+    const c = card(a.title, a.state || (late ? '시간 지남' : '답을 기다림'), a.text);
+    if (a.state || late) return c;
+    const note = el('p', sent.get(a.id) || '', 'soft'), row = el('nav');
+    note.setAttribute('role', 'status');
+    for (const [label, yes] of [['승인', true], ['불가', false]]) {
+      const b = el('button', label);
+      let armed = false;
+      b.disabled = sent.has(a.id);
+      b.onclick = async () => {
+        if (!savedToken()) { $('keybox').hidden = false; $('token').focus(); note.textContent = '먼저 아래에 열쇠를 넣어 주세요.'; return; }
+        if (!armed) {
+          armed = true;
+          b.textContent = label + ' 맞으면 한 번 더';
+          setTimeout(() => { armed = false; b.textContent = label; }, 5000);
+          return;
+        }
+        for (const x of row.children) x.disabled = true;
+        note.textContent = '보내는 중';
+        const bad = await answer(a.id, yes);
+        if (bad) {
+          note.textContent = bad;
+          for (const x of row.children) x.disabled = false;
+          return;
+        }
+        sent.set(a.id, label + ' 답을 보냈습니다. 노트북이 받으면 여기에 표시됩니다.');
+        note.textContent = sent.get(a.id);
+        for (let i = 0; i < 24 && sent.has(a.id); i++) {
+          await new Promise(r => setTimeout(r, 5000));
+          if (document.visibilityState === 'visible' && askKey) await loadAsks(askKey);
+        }
+      };
+      row.append(b);
+    }
+    c.append(row, note);
+    return c;
+  }));
+  for (const a of asks) if (a.state) sent.delete(a.id);
+}
+
+async function answer(id, yes) {
+  try {
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const locked = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv: nonce, additionalData: utf8('answer')}, askKey, utf8(JSON.stringify({id, yes, at: Date.now()}))));
+    const blob = new Uint8Array(12 + locked.length);
+    blob.set(nonce);
+    blob.set(locked, 12);
+    const r = await fetch(repoApi() + '/issues', {method: 'POST', cache: 'no-store', headers: {Authorization: 'Bearer ' + savedToken(), Accept: 'application/vnd.github+json'}, body: JSON.stringify({title: 'answer', body: 'ANS1.' + b64url(blob)})});
+    if (r.status === 201) return '';
+    if (r.status === 401) { localStorage.removeItem('t'); $('keybox').hidden = false; }
+    return r.status === 401 ? '열쇠가 맞지 않습니다. 다시 넣어 주세요.' : r.status === 403 || r.status === 404 ? '열쇠에 권한이 없습니다. Issues를 Read and write로 해 주세요.' : '보내지 못했습니다(' + r.status + '). 다시 눌러 주세요.';
+  } catch (e) { return '인터넷 연결을 확인하고 다시 눌러 주세요.'; }
+}
+
+$('make').href = 'https://github.com/settings/personal-access-tokens/new?name=phone-answer&expires_in=365&issues=write';
+$('keep').onclick = async () => {
+  const t = $('token').value.trim();
+  if (!/^github_pat_[A-Za-z0-9_]{20,}$/.test(t)) { $('kept').textContent = 'github_pat_ 로 시작하는 글자를 넣어 주세요.'; return; }
+  try { localStorage.setItem('t', t); } catch (e) { $('kept').textContent = '저장하지 못했습니다.'; return; }
+  $('token').value = '';
+  $('kept').textContent = '';
+  if (askKey) await loadAsks(askKey);
+};
 
 function card(title, side, text) {
   const c = el('article', '', 'card'), r = el('div', '', 'row');
@@ -314,6 +426,7 @@ async function show(lookBack = false) {
     for (const n of x.notes.slice().reverse()) out.push(card(n.title, n.at, n.body));
     $('body').replaceChildren(...out);
     checkPush(k);
+    loadAsks(k);
   } catch (e) {
     if (mine !== turn) return;
     if (e.message !== 'none' && e.message !== 'net') resetPush();
